@@ -6,9 +6,14 @@ from typing import Optional, Dict, Any, List
 from zoneinfo import ZoneInfo
 
 import gspread
+from google.auth.exceptions import TransportError as GoogleAuthTransportError
 from gspread.exceptions import APIError, WorksheetNotFound
 from oauth2client.service_account import ServiceAccountCredentials
-from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout as RequestsTimeout
+from requests.exceptions import (
+    ConnectionError as RequestsConnectionError,
+    ConnectTimeout as RequestsConnectTimeout,
+    Timeout as RequestsTimeout,
+)
 
 from app.utils.formatting import fmt_hours
 from config import (
@@ -19,6 +24,8 @@ from config import (
 from app.utils.text_utils import format_alert
 
 logger = logging.getLogger("google_api")
+
+GSPREAD_TIMEOUT = (5, 60)  # (connect, read), секунды; без него gspread ждёт ответ бесконечно
 
 # Индексы столбцов в Техлисте (1-based)
 COL_TELEGRAM_ID    = 1  # A
@@ -111,8 +118,24 @@ def _format_shift_value(raw: str) -> str:
 
 class GoogleSheetsClient:
     def __init__(self) -> None:
+        # Конструктор не ходит в сеть: таблица открывается лениво при первом
+        # обращении к self._spreadsheet (обычно внутри _call, с его ретраями).
+        # Иначе сбой сети/DNS в момент импорта хендлеров оставлял модульный
+        # sheets_client = None до перезапуска бота.
         self._client = self._create_client()
-        self._spreadsheet = self._client.open_by_key(SPREADSHEET_ID)
+        self._spreadsheet_cache = None
+
+    @property
+    def _spreadsheet(self):
+        cached = getattr(self, "_spreadsheet_cache", None)
+        if cached is None:
+            cached = self._client.open_by_key(SPREADSHEET_ID)
+            self._spreadsheet_cache = cached
+        return cached
+
+    @_spreadsheet.setter
+    def _spreadsheet(self, value) -> None:
+        self._spreadsheet_cache = value
 
     @staticmethod
     def _create_client() -> gspread.Client:
@@ -129,7 +152,9 @@ class GoogleSheetsClient:
             str(creds_path), scopes
         )
         logger.info("Google Sheets клиент создан, credentials: %s", creds_path)
-        return gspread.authorize(credentials)
+        client = gspread.authorize(credentials)
+        client.set_timeout(GSPREAD_TIMEOUT)
+        return client
 
     # --- Техлист ---
 
@@ -140,13 +165,13 @@ class GoogleSheetsClient:
         return self._call(lambda: self._spreadsheet.worksheet(TECH_SHEET_NAME))
     
     def _reconnect(self) -> None:
-        """Пересоздаёт клиент и подключение к таблице."""
+        """Пересоздаёт клиент; таблица переоткроется лениво при следующем обращении."""
         logger.warning("Переподключение к Google Sheets...")
         self._client = self._create_client()
-        self._spreadsheet = self._client.open_by_key(SPREADSHEET_ID)
-        logger.info("Переподключение к Google Sheets выполнено успешно")
+        self._spreadsheet_cache = None
+        logger.info("Переподключение к Google Sheets: клиент пересоздан")
 
-    def _call(self, fn, *args, **kwargs):
+    def _call(self, fn, *args, idempotent: bool = True, **kwargs):
         """
         Выполняет fn(*args, **kwargs) с retry-логикой для транзиентных ошибок Sheets API.
         - APIError 429 (quota exceeded): exponential sleep (2s, 4s) перед повтором,
@@ -156,9 +181,16 @@ class GoogleSheetsClient:
           таймаут): reconnect() + один повторный вызов; если повтор тоже упал —
           исключение пробрасывается.
         - Прочие исключения: propagate немедленно, без retry.
+        - idempotent=False (вставка/удаление строк по индексу): повтор разрешён только
+          при ConnectTimeout (запрос не ушёл) и при 429 (отклонён до выполнения).
+          ReadTimeout, прочие ConnectionError и APIError 500/503 пробрасываются сразу,
+          без reconnect и без повторного вызова: операция могла уже выполниться.
+        - google.auth TransportError (не удалось получить OAuth-токен, например
+          сбой DNS) считается транзиентной и безопасной для повтора даже при
+          idempotent=False: токен запрашивается до отправки самого запроса.
         """
         _BACKOFF_SECS = [2, 4]
-        _TRANSIENT_NETWORK_ERRORS = (RequestsConnectionError, RequestsTimeout)
+        _TRANSIENT_NETWORK_ERRORS = (RequestsConnectionError, RequestsTimeout, GoogleAuthTransportError)
 
         for attempt in range(3):
             try:
@@ -175,6 +207,8 @@ class GoogleSheetsClient:
                     time.sleep(sleep_secs)
                     continue
                 if e.code in (500, 503):
+                    if not idempotent:
+                        raise
                     logger.warning(
                         "_call: APIError %s — reconnect и один повторный вызов", e.code
                     )
@@ -182,6 +216,8 @@ class GoogleSheetsClient:
                     return fn(*args, **kwargs)
                 raise
             except _TRANSIENT_NETWORK_ERRORS as e:
+                if not idempotent and not isinstance(e, (RequestsConnectTimeout, GoogleAuthTransportError)):
+                    raise
                 logger.warning(
                     "_call: транзиентная сетевая ошибка (%s) — reconnect и один повторный вызов: %s",
                     type(e).__name__, e,
@@ -196,7 +232,7 @@ class GoogleSheetsClient:
             return ws, ws.get_all_values()
         return self._call(_fetch)
 
-    def _call_with_worksheet(self, get_ws, op):
+    def _call_with_worksheet(self, get_ws, op, *, idempotent: bool = True):
         """
         Выполняет op(ws), где ws = get_ws(), с retry-логикой self._call.
         get_ws вызывается заново при КАЖДОЙ попытке (включая повтор после
@@ -204,12 +240,13 @@ class GoogleSheetsClient:
         объектом, протухшим после reconnect() (в отличие от передачи уже
         забинженного метода вроде ws.update, который держит ссылку на старый
         self._spreadsheet/self._client до reconnect).
+        idempotent пробрасывается в _call (см. его докстринг).
         Возвращает (ws, результат op(ws)).
         """
         def _do():
             ws = get_ws()
             return ws, op(ws)
-        return self._call(_do)
+        return self._call(_do, idempotent=idempotent)
 
     def _auto_resize_columns(self, worksheet) -> None:
         """Автоподбор ширины всех столбцов листа через Sheets API."""
@@ -612,6 +649,7 @@ class GoogleSheetsClient:
                 index=new_row,
                 value_input_option="RAW",
             ),
+            idempotent=False,
         )
 
         # Явно применяем границы для новой строки
@@ -1098,7 +1136,8 @@ class GoogleSheetsClient:
                     break
             if tech_row is not None:
                 self._call_with_worksheet(
-                    self._get_techlist_worksheet, lambda ws: ws.delete_rows(tech_row)
+                    self._get_techlist_worksheet, lambda ws: ws.delete_rows(tech_row),
+                    idempotent=False,
                 )
                 logger.info(
                     "dismiss_employee: строка %d удалена из Техлиста (telegram_id=%s)",

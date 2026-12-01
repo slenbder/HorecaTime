@@ -13,7 +13,12 @@
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout as RequestsTimeout
+from requests.exceptions import (
+    ConnectionError as RequestsConnectionError,
+    ConnectTimeout as RequestsConnectTimeout,
+    ReadTimeout as RequestsReadTimeout,
+    Timeout as RequestsTimeout,
+)
 
 from app.services.google_sheets import GoogleSheetsClient
 from app.scheduler.monthly_switch import switch_month
@@ -225,6 +230,125 @@ class TestCallReconnectRetry:
 
         assert fn.call_count == 1
         client._reconnect.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Tests: _call(idempotent=False) — повтор только при ConnectTimeout
+# ---------------------------------------------------------------------------
+
+class TestCallNonIdempotent:
+
+    def test_read_timeout_not_retried(self):
+        client = _make_client()
+        client._reconnect = MagicMock()
+        fn = MagicMock(side_effect=[RequestsReadTimeout("slow"), "ok"])
+
+        with pytest.raises(RequestsReadTimeout):
+            client._call(fn, idempotent=False)
+
+        assert fn.call_count == 1
+        client._reconnect.assert_not_called()
+
+    def test_connect_timeout_retried_once_with_reconnect(self):
+        client = _make_client()
+        client._reconnect = MagicMock()
+        fn = MagicMock(side_effect=[RequestsConnectTimeout("no syn-ack"), "ok"])
+
+        assert client._call(fn, "a", idempotent=False) == "ok"
+
+        assert fn.call_count == 2
+        fn.assert_called_with("a")  # idempotent не утекает в fn
+        client._reconnect.assert_called_once()
+
+    def test_plain_connection_error_not_retried(self):
+        client = _make_client()
+        client._reconnect = MagicMock()
+        fn = MagicMock(side_effect=[RequestsConnectionError("reset"), "ok"])
+
+        with pytest.raises(RequestsConnectionError):
+            client._call(fn, idempotent=False)
+
+        assert fn.call_count == 1
+        client._reconnect.assert_not_called()
+
+    @pytest.mark.parametrize("code", [500, 503])
+    def test_5xx_not_retried(self, code):
+        client = _make_client()
+        client._reconnect = MagicMock()
+        fn = MagicMock(side_effect=[_make_api_error(code), "ok"])
+
+        from gspread.exceptions import APIError
+        with pytest.raises(APIError):
+            client._call(fn, idempotent=False)
+
+        assert fn.call_count == 1
+        client._reconnect.assert_not_called()
+
+    def test_429_still_backs_off_and_retries(self):
+        client = _make_client()
+        client._reconnect = MagicMock()
+        fn = MagicMock(side_effect=[_make_api_error(429), "ok"])
+
+        with patch("app.services.google_sheets.time.sleep") as mock_sleep:
+            assert client._call(fn, idempotent=False) == "ok"
+
+        assert fn.call_count == 2
+        mock_sleep.assert_called_once_with(2)
+        client._reconnect.assert_not_called()
+
+    @pytest.mark.parametrize("error_cls", [RequestsReadTimeout, RequestsConnectionError])
+    def test_idempotent_true_regression_reconnects_and_retries(self, error_cls):
+        client = _make_client()
+        client._reconnect = MagicMock()
+        fn = MagicMock(side_effect=[error_cls("boom"), "ok"])
+
+        assert client._call(fn) == "ok"
+
+        assert fn.call_count == 2
+        client._reconnect.assert_called_once()
+
+    def test_call_with_worksheet_forwards_idempotent(self):
+        client = _make_client()
+        client._call = MagicMock(return_value=("ws", None))
+
+        client._call_with_worksheet(lambda: "ws", lambda ws: None, idempotent=False)
+        assert client._call.call_args.kwargs["idempotent"] is False
+
+        client._call_with_worksheet(lambda: "ws", lambda ws: None)
+        assert client._call.call_args.kwargs["idempotent"] is True
+
+    def test_read_timeout_through_call_with_worksheet_not_retried(self):
+        client = _make_client()
+        client._reconnect = MagicMock()
+        ws = MagicMock()
+        ws.insert_row.side_effect = RequestsReadTimeout("slow")
+
+        with pytest.raises(RequestsReadTimeout):
+            client._call_with_worksheet(lambda: ws, lambda w: w.insert_row([1]), idempotent=False)
+
+        assert ws.insert_row.call_count == 1
+        client._reconnect.assert_not_called()
+
+    def test_insert_row_and_delete_rows_use_idempotent_false(self):
+        """Вызовы ws.insert_row и ws.delete_rows в GoogleSheetsClient помечены idempotent=False."""
+        import ast
+        from pathlib import Path
+        import app.services.google_sheets as gs
+
+        tree = ast.parse(Path(gs.__file__).read_text(encoding="utf-8"))
+        found = {}
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("_call", "_call_with_worksheet")):
+                continue
+            inner = {n.func.attr for n in ast.walk(node)
+                     if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
+            for method in ("insert_row", "delete_rows"):
+                if method in inner:
+                    kw = {k.arg: k.value for k in node.keywords}
+                    found[method] = (isinstance(kw.get("idempotent"), ast.Constant)
+                                     and kw["idempotent"].value is False)
+        assert found == {"insert_row": True, "delete_rows": True}
 
 
 # ---------------------------------------------------------------------------

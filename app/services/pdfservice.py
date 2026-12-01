@@ -5,6 +5,8 @@ from google.oauth2.service_account import Credentials
 
 logger = logging.getLogger("app")
 
+PDF_TIMEOUT = (5, 60)  # (connect, read), секунды
+
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets.readonly",
     "https://www.googleapis.com/auth/drive.readonly",
@@ -49,6 +51,6 @@ class PDFService:
         logger.info("PDFService.get_pdf_bytes: gid=%s range=%s", sheet_id, range_a1)
 
         headers = {"Authorization": f"Bearer {self._creds.token}"}
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=PDF_TIMEOUT)
         response.raise_for_status()
         return response.content

@@ -596,6 +596,7 @@ async def switch_month(bot: Bot, sheets_client, db_path: str) -> dict:
                 sheets_client._call(
                     sheets_client._spreadsheet.batch_update,
                     {"requests": delete_requests},
+                    idempotent=False,  # deleteDimension по индексам: повтор удалил бы другие строки
                 )
             except Exception as e:
                 raise RuntimeError(
